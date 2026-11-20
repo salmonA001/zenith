@@ -406,6 +406,7 @@ impl Server {
             self.players[i].tick(&mut self.world);
         }
         self.sleep();
+        self.world.raining = self.clock.rain > 128;
         rules::run(&mut self.world);
         self.tick_furnaces();
 

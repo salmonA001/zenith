@@ -891,6 +891,26 @@ fn tick_mob(
         e.health -= 2;
         e.hurt_cool = 10;
     }
+    // Fire, cactus and the like hurt whatever touches them, and an animal runs from them.
+    if e.age.is_multiple_of(10) && !e.body.in_lava {
+        let (bw, _) = e.kind.size();
+        let b = e.body.aabb(bw, bh).inflate(0.05);
+        let (lo, hi) = (BlockPos::from_vec(b.min), BlockPos::from_vec(b.max));
+        let burn = (lo.y..=hi.y)
+            .flat_map(|y| (lo.z..=hi.z).flat_map(move |z| (lo.x..=hi.x).map(move |x| BlockPos::new(x, y, z))))
+            .map(|q| reg.block(w.block(q)))
+            .filter(|d| d.fluid == zenith_content::Fluid::None)
+            .map(|d| d.contact_damage)
+            .max()
+            .unwrap_or(0);
+        if burn > 0 {
+            e.health -= i16::from(burn);
+            e.hurt_cool = 10;
+            if !hostile {
+                brain.panic = 40;
+            }
+        }
+    }
 
     // What it wants.
     let mut wish_cell: Option<BlockPos> = None;
@@ -1688,6 +1708,17 @@ mod tests {
         // With the rod put away, the float comes in by itself.
         run(&mut ents, &mut w, &angler(None), 2);
         assert!(!ents.list.contains_key(&float));
+    }
+
+    #[test]
+    fn a_pig_in_fire_gets_hurt_and_runs() {
+        let (mut ents, mut w) = (Entities::default(), flat_world());
+        w.set(BlockPos::new(3, 61, 0), BlockState::of(id::FIRE));
+        let pig = ents.spawn_mob(EntityKind::Pig, DVec3::new(3.5, 61.0, 0.5));
+        let before = ents.list[&pig].health;
+        run(&mut ents, &mut w, &[], 12);
+        assert!(ents.list[&pig].health < before, "the fire burned it");
+        assert!(brain(&ents, pig).panic > 0, "and it runs");
     }
 
     #[test]

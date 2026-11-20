@@ -150,7 +150,12 @@ fn tick_fire(w: &mut ServerWorld, p: BlockPos, state: BlockState) {
     let age = state.meta();
     let fed = Dir::ALL.iter().any(|&d| burns(w, p.offset(d)) > 0);
     let floor = w.reg.lut.collides[w.block(p.offset(Dir::Down)).kind() as usize];
-    if (!floor && !fed) || age >= FIRE_LIFE || (!fed && w.rng.chance(0.4)) {
+    // Rain falling on it puts it out.
+    let rained_on = w.raining && open_to_sky(w, p);
+    if (!floor && !fed) || age >= FIRE_LIFE || (!fed && w.rng.chance(0.4)) || rained_on {
+        if rained_on {
+            w.effect(EffectKind::Fizz, p.center());
+        }
         w.set(p, BlockState::AIR);
         return;
     }
@@ -182,6 +187,11 @@ fn tick_fire(w: &mut ServerWorld, p: BlockPos, state: BlockState) {
     w.set(p, BlockState::new(id::FIRE, age + 1));
     let wait = FIRE_FLARE + u64::from(w.rng.below(FIRE_FLARE as u32));
     w.schedule(p, wait);
+}
+
+/// Whether nothing solid stands anywhere above a cell, so rain falls on it.
+fn open_to_sky(w: &ServerWorld, p: BlockPos) -> bool {
+    (p.y + 1..=MAX_Y).all(|y| !w.reg.lut.collides[w.block(BlockPos::new(p.x, y, p.z)).kind() as usize])
 }
 
 /// Whether a falling block would keep falling through this cell.
@@ -1029,6 +1039,36 @@ pub(crate) mod tests {
             run(&mut w);
         }
         assert!(w.block(BlockPos::new(-6, 61, 5)).is_air());
+    }
+
+    #[test]
+    fn rain_puts_out_a_fire_under_the_sky_but_not_one_under_a_roof() {
+        let mut w = flat_world();
+        let (open, roofed) = (BlockPos::new(2, 61, 0), BlockPos::new(12, 61, 0));
+        // Both fed by planks beside them, so neither dies of hunger first.
+        for p in [open, roofed] {
+            w.set(p.offset(Dir::North), BlockState::of(id::OAK_PLANKS));
+            w.set(p, BlockState::of(id::FIRE));
+        }
+        // A roof over it and all round it.
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                w.set(roofed.add(dx, 2, dz), BlockState::of(id::STONE));
+            }
+        }
+        w.raining = true;
+        let mut open_out = None;
+        for t in 0..80 {
+            w.tick += 1;
+            run(&mut w);
+            if open_out.is_none() && w.block(open).kind() != id::FIRE {
+                open_out = Some(t);
+            }
+        }
+        assert!(open_out.is_some(), "the rain put the open one out: {open_out:?}");
+        let under_roof =
+            (-2..=2).flat_map(|dx| (-2..=2).flat_map(move |dz| (0..2).map(move |dy| roofed.add(dx, dy, dz))));
+        assert!(under_roof.into_iter().any(|q| w.block(q).kind() == id::FIRE), "a roof keeps the rain off");
     }
 
     #[test]

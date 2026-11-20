@@ -48,6 +48,8 @@ pub struct ServerWorld {
     /// Experience earned this tick, by player id: for the server to hand out.
     pub xp_awards: Vec<(u32, u32)>,
     pub tick: u64,
+    /// Raining hard enough to put out fires under the open sky.
+    pub raining: bool,
     pub rng: Rng,
     /// What changed since the last time the server told its players.
     pub changes: Vec<BlockChange>,
@@ -131,6 +133,7 @@ impl ServerWorld {
             signs_changed: Vec::new(),
             xp_awards: Vec::new(),
             tick: 0,
+            raining: false,
             rng: Rng::new(seed ^ 0x5352_5652),
             changes: Vec::new(),
             effects: Vec::new(),

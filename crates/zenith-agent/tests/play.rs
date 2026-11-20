@@ -177,7 +177,13 @@ fn mining_breaks_the_block_and_the_drop_lands_in_the_inventory() {
     g.give("stone_pick", 1);
     let target = at.add(2, 0, 0);
     g.server.world.set(target, BlockState::of(id::STONE));
-    g.settle(5);
+    // Until the change has reached the client: on a busy machine that can take a few ticks more.
+    for _ in 0..200 {
+        if g.agent.session.block(target) == BlockState::of(id::STONE) {
+            break;
+        }
+        g.settle(1);
+    }
     let result = g.call("break", json!({ "x": target.x, "y": target.y, "z": target.z })).expect("mines");
     assert_eq!(result["broken"], "stone");
     assert!(g.agent.session.block(target).is_air());

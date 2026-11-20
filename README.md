@@ -72,7 +72,8 @@ Saves and settings are in your user data folder (on Windows, `%APPDATA%\Zenith`)
   speed them along.
 - **Water, fire and fish**: a copper bucket scoops up a spring of water or lava and pours it out again. A fishing rod
   casts a float, and a pull while something bites brings in a perch or a trout. A tinderbox lights fire, which burns
-  through wood, wool and leaves and dies on bare ground, and a campfire cooks what is laid on it.
+  through wood, wool and leaves, burns creatures that walk into it, dies on bare ground and goes out in the rain,
+  and a campfire cooks what is laid on it.
 - **Moving parts**: water and lava that flow, sand that falls, TNT, and signal wires with levers, lamps and inverters.
 - **Multiplayer**: a dedicated server, and single player is the same server on a thread.
 - **Mods**: content packs that add blocks, items and recipes, found and installed from the **Mods** screen, from web
