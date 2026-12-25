@@ -210,6 +210,119 @@ fn box_in_frustum(planes: &[Vec4; 6], min: Vec3, max: Vec3) -> bool {
     })
 }
 
+/// A shadow map as it was drawn. The map holds only terrain, and does not depend on which way the
+/// camera looks, so until the camera moves some way, the light turns, or terrain in it changes, the
+/// one there is still right, and drawing it again would cost a frame's largest piece of GPU time.
+#[derive(Clone, Copy, Debug)]
+struct ShadowDrawn {
+    /// Where the camera was, which the map's positions are relative to.
+    camera: DVec3,
+    matrix: Mat4,
+    /// The way the light shone.
+    light: Vec3,
+    /// What the map covered, relative to `camera`, to tell whether a change of terrain is in it.
+    planes: [Vec4; 6],
+    /// How many draws filled it, for the debug screen.
+    draws: usize,
+}
+
+/// How far the camera may move before a cascade is drawn again: it still covers all it must, near
+/// enough, and less than its edge fades over.
+const SHADOW_MOVE: [f64; 2] = [1.0, 4.0];
+/// How far the light may turn, as the sine of the angle, before the maps are drawn again: about 0.03
+/// degrees, which moves even a long shadow by less than one of the shadow map's texels.
+const SHADOW_TURN: f32 = 0.0005;
+
+impl ShadowDrawn {
+    /// Whether this map can stand for one drawn from `camera` with the light shining along `light`.
+    fn still_fits(&self, camera: DVec3, light: Vec3, cascade: usize) -> bool {
+        let moved = (camera - self.camera).abs().max_element();
+        moved <= SHADOW_MOVE[cascade] && light.cross(self.light).length() <= SHADOW_TURN
+    }
+
+    /// The map's matrix for positions relative to `camera`, rather than to where it was drawn from.
+    fn matrix_from(&self, camera: DVec3) -> Mat4 {
+        self.matrix * Mat4::from_translation((camera - self.camera).as_vec3())
+    }
+
+    /// Whether a section of terrain is in what the map covers.
+    fn covers(&self, pos: ChunkPos, y: u8) -> bool {
+        let min = Vec3::new(
+            (pos.x as f64 * 16.0 - self.camera.x) as f32,
+            (zenith_core::pos::MIN_Y as f64 + y as f64 * 16.0 - self.camera.y) as f32,
+            (pos.z as f64 * 16.0 - self.camera.z) as f32,
+        );
+        box_in_frustum(&self.planes, min, min + Vec3::splat(16.0))
+    }
+}
+
+/// A column's sections on the GPU: which there are, a bit for each, and where.
+#[derive(Clone, Copy, Default)]
+struct Column {
+    mask: u32,
+    parts: [GpuSection; zenith_core::pos::SECTIONS],
+}
+
+impl Column {
+    fn set(&mut self, y: u8, section: GpuSection) {
+        if let Some(slot) = self.parts.get_mut(y as usize) {
+            *slot = section;
+            self.mask |= 1 << y;
+        }
+    }
+
+    fn clear(&mut self, y: u8) {
+        if let Some(slot) = self.parts.get_mut(y as usize) {
+            *slot = GpuSection::default();
+            self.mask &= !(1 << y);
+        }
+    }
+}
+
+const _: () = assert!(zenith_core::pos::SECTIONS <= 32, "a column's mask has a bit for each section");
+
+/// How much of a box a view takes in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cover {
+    Out,
+    In,
+    Partly,
+}
+
+impl Cover {
+    /// Whether a box inside one covered this way is in view: only a partly covered one needs a look.
+    fn holds(self, planes: &[Vec4; 6], min: Vec3, max: Vec3) -> bool {
+        match self {
+            Cover::Out => false,
+            Cover::In => true,
+            Cover::Partly => box_in_frustum(planes, min, max),
+        }
+    }
+}
+
+/// Whether a box is wholly out of view, wholly in it, or across an edge. Errs only towards `Partly`,
+/// which sends the box's parts to `box_in_frustum` to decide.
+fn cover(planes: &[Vec4; 6], min: Vec3, max: Vec3) -> Cover {
+    let mut all_in = true;
+    for p in planes {
+        let pick = |positive: bool| {
+            Vec3::new(
+                if (p.x >= 0.0) == positive { max.x } else { min.x },
+                if (p.y >= 0.0) == positive { max.y } else { min.y },
+                if (p.z >= 0.0) == positive { max.z } else { min.z },
+            )
+        };
+        let (far, near) = (pick(true), pick(false));
+        if p.x * far.x + p.y * far.y + p.z * far.z + p.w < 0.0 {
+            return Cover::Out;
+        }
+        if p.x * near.x + p.y * near.y + p.z * near.z + p.w < 0.0 {
+            all_in = false;
+        }
+    }
+    if all_in { Cover::In } else { Cover::Partly }
+}
+
 #[derive(Clone, Copy, Default)]
 struct GpuSection {
     opaque: Span,
@@ -222,6 +335,79 @@ struct Draw {
     span: Span,
     instance: u32,
     distance: f32,
+}
+
+/// One section's draw, as the GPU reads it from a buffer: the layout of `DrawIndexedIndirectArgs`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct DrawArgs {
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+}
+
+impl DrawArgs {
+    /// Never more indices than the shared buffer of them holds, so nothing read is out of range even
+    /// with wgpu not checking (see `new_instance`). Spans come from the arena, so they are in it.
+    fn of(span: Span, instance: u32) -> Self {
+        Self {
+            index_count: (span.len / 4).min(MAX_QUADS) * 6,
+            instance_count: 1,
+            first_index: 0,
+            base_vertex: span.start as i32,
+            first_instance: instance,
+        }
+    }
+}
+
+/// At most this many draws come from one section: three layers in view, two in each shadow cascade.
+const DRAWS_PER_SECTION: u64 = 7;
+
+/// Where a run of draws sits in the buffer of draw arguments.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Run {
+    offset: u64,
+    count: u32,
+}
+
+impl Run {
+    fn add(args: &mut Vec<DrawArgs>, draws: impl Iterator<Item = (Span, u32)>) -> Self {
+        let start = args.len();
+        args.extend(draws.map(|(span, instance)| DrawArgs::of(span, instance)));
+        Self { offset: (start * std::mem::size_of::<DrawArgs>()) as u64, count: (args.len() - start) as u32 }
+    }
+}
+
+/// Every run a frame draws: the layers in view, then each shadow cascade's opaque and cut-out parts.
+#[derive(Clone, Copy, Debug, Default)]
+struct Runs {
+    opaque: Run,
+    cutout: Run,
+    water: Run,
+    shadow: [[Run; 2]; 2],
+}
+
+/// Draws a run of sections: in a single call from the buffer of arguments where the device can, else
+/// one call a section. Both draw the same thing in the same order.
+fn draw_sections(
+    pass: &mut wgpu::RenderPass<'_>,
+    batched: Option<(&wgpu::Buffer, Run)>,
+    draws: impl Iterator<Item = (Span, u32)>,
+) {
+    match batched {
+        Some((buffer, run)) => {
+            if run.count > 0 {
+                pass.multi_draw_indexed_indirect(buffer, run.offset, run.count);
+            }
+        }
+        None => {
+            for (span, instance) in draws {
+                pass.draw_indexed(0..span.len / 4 * 6, span.start as i32, instance..instance + 1);
+            }
+        }
+    }
 }
 
 /// Numbers worth showing on the debug screen.
@@ -580,7 +766,14 @@ pub struct Renderer {
     quad_indices: wgpu::Buffer,
     instances: wgpu::Buffer,
     instance_data: Vec<[f32; 3]>,
+    /// Each frame's terrain draws, for the GPU to read, where the device can draw from a buffer.
+    draw_args: Option<wgpu::Buffer>,
+    arg_data: Vec<DrawArgs>,
     sections: FxMap<(ChunkPos, u8), GpuSection>,
+    /// The same sections by column, for culling a column at once.
+    columns: FxMap<ChunkPos, Column>,
+    /// What each shadow cascade's map was last drawn from. Nothing there: it must be drawn again.
+    shadow_drawn: [Option<ShadowDrawn>; 2],
     entity_buffer: wgpu::Buffer,
     entity_capacity: u64,
     ui_vertices: wgpu::Buffer,
@@ -604,7 +797,14 @@ pub struct Renderer {
 }
 
 pub fn new_instance() -> wgpu::Instance {
-    wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env())
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    // wgpu checks every draw read from a buffer with a compute pass of its own, which costs CPU and GPU
+    // time on each of thousands of terrain draws a frame. The game writes all of them itself, each in
+    // range by construction (`DrawArgs::of`). WGPU_VALIDATION_INDIRECT_CALL=1 brings the check back.
+    if std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_none() {
+        desc.flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    }
+    wgpu::Instance::new(desc)
 }
 
 /// Picks the best GPU there is, preferring one that can draw to `surface`.
@@ -636,19 +836,21 @@ pub fn open_device(
             ..Default::default()
         }))
     };
+    // Drawing every section of a layer in one call needs each of those draws to name its own section.
+    let batched = adapter.features() & wgpu::Features::INDIRECT_FIRST_INSTANCE;
     let opened = if tracing_blocker(&adapter).is_none() {
         let traced = wgpu::Limits {
             // The shaders read the whole vertex arena, to see what a ray hit.
             max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
             ..required.clone().using_acceleration_structure_values(limits.clone())
         };
-        open(rt::features(), traced, experimental_features()).or_else(|e| {
+        open(rt::features() | batched, traced, experimental_features()).or_else(|e| {
             // A driver that offers ray tracing and then fails to deliver it should not cost the game.
             eprintln!("zenith: the graphics device would not open with ray tracing, so it is off: {e}");
-            open(wgpu::Features::empty(), required.clone(), wgpu::ExperimentalFeatures::disabled())
+            open(batched, required.clone(), wgpu::ExperimentalFeatures::disabled())
         })
     } else {
-        open(wgpu::Features::empty(), required, wgpu::ExperimentalFeatures::disabled())
+        open(batched, required, wgpu::ExperimentalFeatures::disabled())
     };
     let (device, queue) = opened.map_err(|e| format!("Could not open the graphics device: {e}"))?;
     Ok((adapter, device, queue))
@@ -1269,6 +1471,15 @@ impl Renderer {
             })
         };
         let instances = dynamic("section origins", MAX_INSTANCES * 12, wgpu::BufferUsages::VERTEX);
+        // Thousands of sections, each a call of its own, cost more of the CPU than all else in a frame.
+        // ZENITH_NO_BATCHED_DRAWS turns this off, to compare.
+        let batched = device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+            && adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION)
+            && std::env::var_os("ZENITH_NO_BATCHED_DRAWS").is_none();
+        let draw_args = batched.then(|| {
+            let size = MAX_INSTANCES * DRAWS_PER_SECTION * std::mem::size_of::<DrawArgs>() as u64;
+            dynamic("draw arguments", size, wgpu::BufferUsages::INDIRECT)
+        });
         let far_instances = dynamic("far origins", 4096 * 12, wgpu::BufferUsages::VERTEX);
         let entity_capacity = 1 << 21;
         let entity_buffer = dynamic("entities", entity_capacity, wgpu::BufferUsages::VERTEX);
@@ -1336,7 +1547,11 @@ impl Renderer {
             quad_indices,
             instances,
             instance_data: Vec::new(),
+            draw_args,
+            arg_data: Vec::new(),
             sections: FxMap::default(),
+            columns: FxMap::default(),
+            shadow_drawn: [None, None],
             entity_buffer,
             entity_capacity,
             ui_vertices,
@@ -1371,6 +1586,8 @@ impl Renderer {
         self.skin = paint_skin(&self.device, &self.queue, &self.skin_parts, reg, self.skin.classic);
         self.crack_layer = self.skin.crack_layer;
         self.tile_count = self.skin.tile_count;
+        // What a leaf lets through comes from its picture, so shadows are drawn again with the new ones.
+        self.shadow_drawn = [None, None];
     }
 
     /// Paints everything again for the other look, if it is not the one painted already.
@@ -1380,6 +1597,7 @@ impl Renderer {
         }
         if let Ok(reg) = Registry::from_bytes(&self.skin.registry) {
             self.skin = paint_skin(&self.device, &self.queue, &self.skin_parts, &reg, classic);
+            self.shadow_drawn = [None, None];
         }
     }
 
@@ -1503,6 +1721,8 @@ impl Renderer {
 
     pub fn clear_world(&mut self) {
         let spans: Vec<GpuSection> = self.sections.drain().map(|(_, s)| s).collect();
+        self.columns.clear();
+        self.shadow_drawn = [None, None];
         for s in spans {
             self.arena.release(s.opaque);
             self.arena.release(s.cutout);
@@ -1557,6 +1777,8 @@ impl Renderer {
             spans[i] = span;
         }
         self.sections.insert((pos, y), GpuSection { opaque: spans[0], cutout: spans[1], water: spans[2] });
+        self.columns.entry(pos).or_default().set(y, GpuSection { opaque: spans[0], cutout: spans[1], water: spans[2] });
+        self.terrain_changed(pos, y);
         if let Some(tracer) = &mut self.tracer {
             tracer.changed((pos, y));
         }
@@ -1582,6 +1804,22 @@ impl Renderer {
             self.arena.release(s.opaque);
             self.arena.release(s.cutout);
             self.arena.release(s.water);
+            if let Some(column) = self.columns.get_mut(&pos) {
+                column.clear(y);
+                if column.mask == 0 {
+                    self.columns.remove(&pos);
+                }
+            }
+            self.terrain_changed(pos, y);
+        }
+    }
+
+    /// A section was drawn, changed or went: any shadow map with it in must be drawn again.
+    fn terrain_changed(&mut self, pos: ChunkPos, y: u8) {
+        for drawn in &mut self.shadow_drawn {
+            if drawn.is_some_and(|d| d.covers(pos, y)) {
+                *drawn = None;
+            }
         }
     }
 
@@ -1677,7 +1915,7 @@ impl Renderer {
         let up_hint = if light_fwd.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
         let right = light_fwd.cross(up_hint).normalize();
         let up = right.cross(light_fwd).normalize();
-        let shadow_matrices: [Mat4; 2] = std::array::from_fn(|i| {
+        let fresh: [Mat4; 2] = std::array::from_fn(|i| {
             let r = CASCADES[i];
             let texel = 2.0 * r as f64 / SHADOW_SIZE as f64;
             let (px, py) = (cam.pos.dot(right.as_dvec3()), cam.pos.dot(up.as_dvec3()));
@@ -1687,8 +1925,27 @@ impl Renderer {
             let eye = center - light_fwd * (depth * 0.5);
             orthographic(r, depth) * look_to(eye, light_fwd, up)
         });
-        for (i, m) in shadow_matrices.iter().enumerate() {
-            self.queue.write_buffer(&self.shadow_uniforms[i], 0, bytemuck::cast_slice(&m.to_cols_array_2d()));
+        // Traced shadows need no map, and the classic look has no shadows.
+        let want_shadows = !traced && !frame.classic && sky.light_strength > 0.001;
+        if !want_shadows {
+            self.shadow_drawn = [None, None];
+        }
+        // A map is drawn again only when the one there no longer fits; otherwise it is read from here.
+        let redraw: [bool; 2] = std::array::from_fn(|c| {
+            want_shadows && !self.shadow_drawn[c].is_some_and(|d| d.still_fits(cam.pos, light_fwd, c))
+        });
+        let shadow_matrices: [Mat4; 2] = std::array::from_fn(|c| match self.shadow_drawn[c] {
+            Some(d) if !redraw[c] => d.matrix_from(cam.pos),
+            _ => fresh[c],
+        });
+        for c in 0..2 {
+            if redraw[c] {
+                self.queue.write_buffer(
+                    &self.shadow_uniforms[c],
+                    0,
+                    bytemuck::cast_slice(&fresh[c].to_cols_array_2d()),
+                );
+            }
         }
 
         let wrap = |v: f64| (v.rem_euclid(4096.0)) as f32;
@@ -1743,65 +2000,106 @@ impl Renderer {
 
         // Which sections each pass needs.
         let main_planes = frustum_planes(view_proj);
-        let shadow_planes = [frustum_planes(shadow_matrices[0]), frustum_planes(shadow_matrices[1])];
+        let shadow_planes = [frustum_planes(fresh[0]), frustum_planes(fresh[1])];
         self.instance_data.clear();
         let (mut opaque, mut cutout, mut water) = (Vec::new(), Vec::new(), Vec::new());
         let mut shadow_lists: [Vec<(Span, u32, bool)>; 2] = [Vec::new(), Vec::new()];
-        // Traced shadows need no map, and the classic look has no shadows.
-        let want_shadows = !traced && !frame.classic && sky.light_strength > 0.001;
         let mut quads = 0u64;
-        for (&(pos, y), s) in &self.sections {
-            let min = Vec3::new(
-                ((pos.x as f64 * 16.0) - cam.pos.x) as f32,
-                ((zenith_core::pos::MIN_Y as f64 + y as f64 * 16.0) - cam.pos.y) as f32,
-                ((pos.z as f64 * 16.0) - cam.pos.z) as f32,
-            );
-            let max = min + Vec3::splat(16.0);
-            let in_main = box_in_frustum(&main_planes, min, max);
-            let in_shadow = [
-                want_shadows && box_in_frustum(&shadow_planes[0], min, max),
-                want_shadows && box_in_frustum(&shadow_planes[1], min, max),
-            ];
-            if !in_main && !in_shadow[0] && !in_shadow[1] {
+        // Set when there are more sections in view than instances to draw them with.
+        let mut cut_short = false;
+        // A whole column of sections at a time first: most are wholly out of view, or wholly in it,
+        // and need no section looked at one by one.
+        let bottom = |y: u32| (zenith_core::pos::MIN_Y as f64 + y as f64 * 16.0 - cam.pos.y) as f32;
+        'columns: for (&pos, column) in &self.columns {
+            let mask = column.mask;
+            let (x, z) = (((pos.x as f64 * 16.0) - cam.pos.x) as f32, ((pos.z as f64 * 16.0) - cam.pos.z) as f32);
+            let (lo, hi) = (mask.trailing_zeros(), 31 - mask.leading_zeros());
+            let (col_min, col_max) = (Vec3::new(x, bottom(lo), z), Vec3::new(x + 16.0, bottom(hi + 1), z + 16.0));
+            let see = cover(&main_planes, col_min, col_max);
+            let shade = [0, 1].map(|c| if redraw[c] { cover(&shadow_planes[c], col_min, col_max) } else { Cover::Out });
+            if see == Cover::Out && shade == [Cover::Out; 2] {
                 continue;
             }
-            if self.instance_data.len() as u64 >= MAX_INSTANCES {
-                break;
-            }
-            let instance = self.instance_data.len() as u32;
-            self.instance_data.push(min.to_array());
-            let center = min + Vec3::splat(8.0);
-            let distance = center.length_squared();
-            if in_main {
-                if s.opaque.len > 0 {
-                    opaque.push(Draw { span: s.opaque, instance, distance });
-                    quads += s.opaque.len as u64 / 4;
+            let mut rest = mask;
+            while rest != 0 {
+                let y = rest.trailing_zeros();
+                rest &= rest - 1;
+                let s = &column.parts[y as usize];
+                let min = Vec3::new(x, bottom(y), z);
+                let max = min + Vec3::splat(16.0);
+                let in_main = see.holds(&main_planes, min, max);
+                let in_shadow =
+                    [shade[0].holds(&shadow_planes[0], min, max), shade[1].holds(&shadow_planes[1], min, max)];
+                if !in_main && !in_shadow[0] && !in_shadow[1] {
+                    continue;
                 }
-                if s.cutout.len > 0 {
-                    cutout.push(Draw { span: s.cutout, instance, distance });
-                    quads += s.cutout.len as u64 / 4;
+                if self.instance_data.len() as u64 >= MAX_INSTANCES {
+                    cut_short = true;
+                    break 'columns;
                 }
-                if s.water.len > 0 {
-                    water.push(Draw { span: s.water, instance, distance });
-                    quads += s.water.len as u64 / 4;
-                }
-            }
-            for c in 0..2 {
-                if in_shadow[c] {
+                let instance = self.instance_data.len() as u32;
+                self.instance_data.push(min.to_array());
+                let center = min + Vec3::splat(8.0);
+                let distance = center.length_squared();
+                if in_main {
                     if s.opaque.len > 0 {
-                        shadow_lists[c].push((s.opaque, instance, false));
+                        opaque.push(Draw { span: s.opaque, instance, distance });
+                        quads += s.opaque.len as u64 / 4;
                     }
                     if s.cutout.len > 0 {
-                        shadow_lists[c].push((s.cutout, instance, true));
+                        cutout.push(Draw { span: s.cutout, instance, distance });
+                        quads += s.cutout.len as u64 / 4;
+                    }
+                    if s.water.len > 0 {
+                        water.push(Draw { span: s.water, instance, distance });
+                        quads += s.water.len as u64 / 4;
+                    }
+                }
+                for c in 0..2 {
+                    if in_shadow[c] {
+                        if s.opaque.len > 0 {
+                            shadow_lists[c].push((s.opaque, instance, false));
+                        }
+                        if s.cutout.len > 0 {
+                            shadow_lists[c].push((s.cutout, instance, true));
+                        }
                     }
                 }
             }
         }
+        for c in 0..2 {
+            // A map missing some of its casters is drawn again next frame rather than kept.
+            if redraw[c] && !cut_short {
+                let (matrix, planes, draws) = (fresh[c], shadow_planes[c], shadow_lists[c].len());
+                self.shadow_drawn[c] = Some(ShadowDrawn { camera: cam.pos, matrix, light: light_fwd, planes, draws });
+            }
+        }
         // Nearest first: what is hidden then costs no shading. Water the other way round, to blend.
-        opaque.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance));
-        cutout.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance));
-        water.sort_unstable_by(|a, b| b.distance.total_cmp(&a.distance));
+        // Distances are squares, never below zero, and such floats sort as their bits do.
+        opaque.sort_unstable_by_key(|d| d.distance.to_bits());
+        cutout.sort_unstable_by_key(|d| d.distance.to_bits());
+        water.sort_unstable_by_key(|d| std::cmp::Reverse(d.distance.to_bits()));
         self.queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(&self.instance_data));
+
+        // Every draw's arguments, in the order they are drawn, so that each run is one call.
+        self.arg_data.clear();
+        let runs = self.draw_args.is_some().then(|| {
+            let args = &mut self.arg_data;
+            let opaque = Run::add(args, opaque.iter().map(|d| (d.span, d.instance)));
+            let cutout = Run::add(args, cutout.iter().map(|d| (d.span, d.instance)));
+            let water = Run::add(args, water.iter().map(|d| (d.span, d.instance)));
+            let shadow = std::array::from_fn(|c| {
+                let list = &shadow_lists[c];
+                let part = |cut: bool| list.iter().filter(move |d| d.2 == cut).map(|d| (d.0, d.1));
+                [Run::add(args, part(false)), Run::add(args, part(true))]
+            });
+            Runs { opaque, cutout, water, shadow }
+        });
+        if let Some(buffer) = &self.draw_args
+            && !self.arg_data.is_empty()
+        {
+            self.queue.write_buffer(buffer, 0, bytemuck::cast_slice(&self.arg_data));
+        }
 
         // Far terrain.
         let mut far_draws = Vec::new();
@@ -1875,6 +2173,10 @@ impl Renderer {
         // Shadows, unless rays are doing it or the look has none.
         let shadow_passes = if traced || frame.classic { 0 } else { 2 };
         for c in 0..shadow_passes {
+            if want_shadows && !redraw[c] {
+                // The map there still fits.
+                continue;
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow"),
                 color_attachments: &[],
@@ -1892,18 +2194,13 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.arena_buffer.slice(..));
             pass.set_vertex_buffer(1, self.instances.slice(..));
             pass.set_index_buffer(self.quad_indices.slice(..), wgpu::IndexFormat::Uint32);
+            let list = &shadow_lists[c];
+            let part = |cut: bool| list.iter().filter(move |d| d.2 == cut).map(|d| (d.0, d.1));
+            let args = self.draw_args.as_ref();
             pass.set_pipeline(&self.shadow_opaque);
-            for &(span, instance, is_cutout) in &shadow_lists[c] {
-                if !is_cutout {
-                    pass.draw_indexed(0..span.len / 4 * 6, span.start as i32, instance..instance + 1);
-                }
-            }
+            draw_sections(&mut pass, args.zip(runs.map(|r| r.shadow[c][0])), part(false));
             pass.set_pipeline(&self.shadow_cutout);
-            for &(span, instance, is_cutout) in &shadow_lists[c] {
-                if is_cutout {
-                    pass.draw_indexed(0..span.len / 4 * 6, span.start as i32, instance..instance + 1);
-                }
-            }
+            draw_sections(&mut pass, args.zip(runs.map(|r| r.shadow[c][1])), part(true));
         }
 
         // The world.
@@ -1951,14 +2248,11 @@ impl Renderer {
             if let Some((_, bind)) = traced_with {
                 pass.set_bind_group(2, bind, &[]);
             }
+            let args = self.draw_args.as_ref();
             pass.set_pipeline(traced_with.map_or(&self.terrain_opaque, |(p, _)| &p.opaque));
-            for d in &opaque {
-                pass.draw_indexed(0..d.span.len / 4 * 6, d.span.start as i32, d.instance..d.instance + 1);
-            }
+            draw_sections(&mut pass, args.zip(runs.map(|r| r.opaque)), opaque.iter().map(|d| (d.span, d.instance)));
             pass.set_pipeline(traced_with.map_or(&self.terrain_cutout, |(p, _)| &p.cutout));
-            for d in &cutout {
-                pass.draw_indexed(0..d.span.len / 4 * 6, d.span.start as i32, d.instance..d.instance + 1);
-            }
+            draw_sections(&mut pass, args.zip(runs.map(|r| r.cutout)), cutout.iter().map(|d| (d.span, d.instance)));
             if !ranges[0].is_empty() {
                 pass.set_pipeline(&self.entity_opaque);
                 pass.set_bind_group(0, &self.skin.entity_bind, &[]);
@@ -1994,9 +2288,8 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.arena_buffer.slice(..));
                 pass.set_vertex_buffer(1, self.instances.slice(..));
                 pass.set_index_buffer(self.quad_indices.slice(..), wgpu::IndexFormat::Uint32);
-                for d in &water {
-                    pass.draw_indexed(0..d.span.len / 4 * 6, d.span.start as i32, d.instance..d.instance + 1);
-                }
+                let args = self.draw_args.as_ref().zip(runs.map(|r| r.water));
+                draw_sections(&mut pass, args, water.iter().map(|d| (d.span, d.instance)));
             }
             if !ranges[1].is_empty() {
                 pass.set_pipeline(&self.entity_alpha);
@@ -2110,7 +2403,7 @@ impl Renderer {
         self.stats = RenderStats {
             sections: self.sections.len(),
             drawn: opaque.len() + cutout.len() + water.len(),
-            shadow_drawn: shadow_lists[0].len() + shadow_lists[1].len(),
+            shadow_drawn: self.shadow_drawn.iter().flatten().map(|d| d.draws).sum(),
             quads,
             arena_used_mb: (self.arena.used as u64 * VERTEX_SIZE) as f32 / 1_048_576.0,
             arena_capacity_mb: (self.arena.capacity as u64 * VERTEX_SIZE) as f32 / 1_048_576.0,
@@ -2207,6 +2500,148 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Numbers that look random enough, the same on every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn next(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 40) as f32 / (1u64 << 24) as f32
+        }
+
+        fn within(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.next()
+        }
+    }
+
+    /// Views of the kinds a frame culls against: the camera's, and both shadow cascades'.
+    fn some_views(dice: &mut Dice) -> Vec<[Vec4; 6]> {
+        let mut views = Vec::new();
+        for _ in 0..12 {
+            let yaw = dice.within(0.0, std::f32::consts::TAU);
+            let pitch = dice.within(-1.4, 1.4);
+            let forward = Vec3::new(yaw.cos() * pitch.cos(), pitch.sin(), yaw.sin() * pitch.cos());
+            views.push(frustum_planes(perspective(1.2, 16.0 / 9.0) * look_to(Vec3::ZERO, forward, Vec3::Y)));
+            let light = Vec3::new(dice.within(-1.0, 1.0), -1.0, dice.within(-1.0, 1.0)).normalize();
+            let right = light.cross(Vec3::Y).normalize();
+            let up = right.cross(light).normalize();
+            for r in CASCADES {
+                let depth = 280.0 + r * 2.0;
+                views.push(frustum_planes(orthographic(r, depth) * look_to(-light * (depth * 0.5), light, up)));
+            }
+        }
+        views
+    }
+
+    #[test]
+    fn culling_a_column_at_once_keeps_exactly_the_sections_one_by_one_would() {
+        let mut dice = Dice(7);
+        let views = some_views(&mut dice);
+        let mut checked = [0usize; 3];
+        for planes in &views {
+            for _ in 0..400 {
+                let (x, z) = (dice.within(-600.0, 600.0), dice.within(-600.0, 600.0));
+                let lo = (dice.next() * 20.0) as u32;
+                let hi = lo + (dice.next() * 4.0) as u32;
+                let bottom = |y: u32| -64.0 + y as f32 * 16.0 - dice_free_height(x, z);
+                let (col_min, col_max) = (Vec3::new(x, bottom(lo), z), Vec3::new(x + 16.0, bottom(hi + 1), z + 16.0));
+                let cover = cover(planes, col_min, col_max);
+                checked[cover as usize] += 1;
+                for y in lo..=hi {
+                    let min = Vec3::new(x, bottom(y), z);
+                    let max = min + Vec3::splat(16.0);
+                    assert_eq!(cover.holds(planes, min, max), box_in_frustum(planes, min, max), "{cover:?} at {min}");
+                }
+            }
+        }
+        // Every kind of answer came up, or the test proves little.
+        assert!(checked.iter().all(|&n| n > 50), "{checked:?}");
+    }
+
+    /// A camera height that varies with where the column is, so columns sit above and below it.
+    fn dice_free_height(x: f32, z: f32) -> f32 {
+        (x * 0.37 + z * 0.11).sin() * 120.0 + 70.0
+    }
+
+    #[test]
+    fn a_shadow_map_kept_from_a_little_way_back_puts_everything_where_a_new_one_would() {
+        let light = Vec3::new(0.3, -0.8, 0.2).normalize();
+        let right = light.cross(Vec3::Y).normalize();
+        let up = right.cross(light).normalize();
+        let matrix = orthographic(CASCADES[1], 620.0) * look_to(-light * 310.0, light, up);
+        let drawn_from = DVec3::new(1_000_123.25, 71.5, -2_000_456.75);
+        let drawn = ShadowDrawn { camera: drawn_from, matrix, light, planes: frustum_planes(matrix), draws: 0 };
+        let now = drawn_from + DVec3::new(0.8, -0.3, 0.6);
+        for world in [DVec3::new(1_000_140.0, 64.0, -2_000_430.0), DVec3::new(1_000_050.0, 90.0, -2_000_500.0)] {
+            let then = matrix * (world - drawn_from).as_vec3().extend(1.0);
+            let kept = drawn.matrix_from(now) * (world - now).as_vec3().extend(1.0);
+            assert!((then - kept).abs().max_element() < 1e-5, "{then} against {kept}");
+        }
+    }
+
+    #[test]
+    fn a_shadow_map_is_drawn_again_once_the_camera_or_the_light_has_moved_far_enough() {
+        let light = Vec3::new(0.3, -0.8, 0.2).normalize();
+        let camera = DVec3::new(10.0, 70.0, 10.0);
+        let drawn = ShadowDrawn { camera, matrix: Mat4::IDENTITY, light, planes: [Vec4::ZERO; 6], draws: 0 };
+        assert!(drawn.still_fits(camera, light, 0));
+        assert!(drawn.still_fits(camera + DVec3::new(0.9, 0.0, -0.9), light, 0));
+        assert!(!drawn.still_fits(camera + DVec3::new(1.1, 0.0, 0.0), light, 0));
+        assert!(drawn.still_fits(camera + DVec3::new(3.0, 0.0, 0.0), light, 1));
+        assert!(!drawn.still_fits(camera + DVec3::new(0.0, -4.5, 0.0), light, 1));
+        // A tick of a day's turning is too little to see; a second's worth is not.
+        let turned = |degrees: f32| (glam::Quat::from_rotation_z(degrees.to_radians()) * light).normalize();
+        assert!(drawn.still_fits(camera, turned(0.015), 1));
+        assert!(!drawn.still_fits(camera, turned(0.3), 1));
+    }
+
+    #[test]
+    fn a_change_of_terrain_in_a_shadow_map_is_noticed_and_one_outside_it_is_not() {
+        let light = Vec3::new(0.0, -1.0, 0.0);
+        let matrix = orthographic(CASCADES[0], 352.0) * look_to(-light * 176.0, light, Vec3::Z);
+        let camera = DVec3::new(8.0, 70.0, 8.0);
+        let drawn = ShadowDrawn { camera, matrix, light, planes: frustum_planes(matrix), draws: 0 };
+        // Straight below the camera, at the height of the camera.
+        assert!(drawn.covers(ChunkPos::new(0, 0), ((70 + 64) / 16) as u8));
+        // Far to one side.
+        assert!(!drawn.covers(ChunkPos::new(40, 0), ((70 + 64) / 16) as u8));
+    }
+
+    #[test]
+    fn draw_arguments_are_laid_out_as_the_gpu_reads_them() {
+        assert_eq!(std::mem::size_of::<DrawArgs>(), 20);
+        let args = DrawArgs::of(Span { start: 400, len: 40 }, 3);
+        assert_eq!(
+            args,
+            DrawArgs { index_count: 60, instance_count: 1, first_index: 0, base_vertex: 400, first_instance: 3 }
+        );
+        // Never past the end of the shared indices.
+        assert_eq!(DrawArgs::of(Span { start: 0, len: u32::MAX }, 0).index_count, MAX_QUADS * 6);
+        let mut list = Vec::new();
+        let first = Run::add(&mut list, [(Span { start: 0, len: 4 }, 0), (Span { start: 4, len: 8 }, 1)].into_iter());
+        let second = Run::add(&mut list, std::iter::empty());
+        let third = Run::add(&mut list, [(Span { start: 12, len: 4 }, 2)].into_iter());
+        assert_eq!(first, Run { offset: 0, count: 2 });
+        assert_eq!(second, Run { offset: 40, count: 0 });
+        assert_eq!(third, Run { offset: 40, count: 1 });
+        assert_eq!(list[2].first_instance, 2);
+    }
+
+    #[test]
+    fn a_column_knows_which_of_its_sections_there_are() {
+        let mut column = Column::default();
+        let section = GpuSection { opaque: Span { start: 8, len: 4 }, ..Default::default() };
+        column.set(0, section);
+        column.set(23, section);
+        assert_eq!(column.mask, 1 | 1 << 23);
+        column.clear(0);
+        assert_eq!(column.mask, 1 << 23);
+        assert_eq!(column.parts[23].opaque.start, 8);
+        // Outside the world: nothing happens, rather than a crash.
+        column.set(30, section);
+        assert_eq!(column.mask, 1 << 23);
+    }
 
     /// A shader mistake is otherwise a crash on the first frame, on the player's machine.
     #[test]

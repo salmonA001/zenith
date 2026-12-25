@@ -1,11 +1,12 @@
 # Benchmarks
 
-Measured on 3 November 2026, and the two looks on 6 November, on one desktop:
+Measured on 3 November 2026, the two looks on 6 November and the faster drawing on 25 December, on one desktop:
 
 - Intel Core i5-14400F (10 cores, 16 threads), 32 GB, NVIDIA GeForce RTX 5060, Windows 11
 - Rust 1.99.1, release builds
 
-The raw results are in [benchmarks/2026-11-03](benchmarks/2026-11-03) and [benchmarks/2026-11-06](benchmarks/2026-11-06).
+The raw results are in [benchmarks/2026-11-03](benchmarks/2026-11-03), [benchmarks/2026-11-06](benchmarks/2026-11-06) and
+[benchmarks/2026-12-25](benchmarks/2026-12-25).
 Each section says how to repeat it.
 
 ## Terrain
@@ -42,6 +43,9 @@ The game itself with no window (`--offscreen --uncapped`), at 1920 by 1080, stan
 and looking out to sea and the mountains. It waits for the GPU at the end of every frame, so the frame time includes the
 GPU's share. "Time to a complete view" runs from starting the program, making a new world included, to every chunk in
 view being on the GPU.
+
+The tables up to [Drawing less each frame](#drawing-less-each-frame) were measured before the changes it describes, and
+that section has the numbers as they are now.
 
 | View distance | Time to a complete view | fps | Frame ms, average | Frame ms, p99 | CPU ms a frame | Sections drawn | Quads | Vertex MB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -97,6 +101,59 @@ Tracing costs less than what it replaces: the two shadow-map passes, which draw 
 The first version cost about 2 ms of CPU time a frame, because it rebuilt the top-level structure around the camera every
 frame. Now the sections sit around an anchor that moves only every kilometre, and the top level is rebuilt only when
 sections come, go or change.
+
+### Drawing less each frame
+
+Measured on 25 December 2026: the build before these changes against the build after them, taking turns run by run so
+that a busier or quieter machine falls on both alike. Each figure is the average of two runs.
+
+Standing still, as in the runs above:
+
+| Look | View distance | fps | Frame ms, average | Frame ms, p99 | CPU ms a frame |
+| --- | --- | --- | --- | --- | --- |
+| modern | 16 | 311 → 562 | 3.28 → 1.83 | 4.19 → 2.52 | 1.61 → 0.72 |
+| modern | 32 | 194 → 382 | 5.20 → 2.65 | 6.54 → 3.50 | 2.75 → 0.96 |
+| modern, ray traced | 16 | 428 → 454 | 2.39 → 2.25 | 3.18 → 2.91 | 1.03 → 0.84 |
+| modern, ray traced | 32 | 265 → 332 | 3.82 → 3.06 | 4.81 → 3.94 | 1.84 → 1.11 |
+| modern, ray traced | 48 | 181 → 243 | 5.61 → 4.16 | 7.05 → 5.31 | 2.97 → 1.53 |
+| classic | 16 | 645 → 729 | 1.61 → 1.42 | 2.19 → 1.84 | 0.73 → 0.49 |
+| classic | 32 | 349 → 457 | 2.91 → 2.22 | 3.70 → 2.92 | 1.46 → 0.73 |
+
+Flying forward at a sprint, about 11 blocks a second, timed from the third second of flight:
+
+| Look | View distance | fps | Frame ms, average | Frame ms, p99 | CPU ms a frame |
+| --- | --- | --- | --- | --- | --- |
+| modern | 16 | 303 → 518 | 3.40 → 1.95 | 4.85 → 2.97 | 1.59 → 0.66 |
+| modern | 32 | 192 → 348 | 5.27 → 2.95 | 7.17 → 4.69 | 2.73 → 1.10 |
+
+At view distance 32 in the modern look, a frame took about 3 ms of CPU time and as much again on the GPU. Half the CPU
+time went on handing wgpu one draw call for each section in each pass, over 13,000 calls, and nearly a third on culling
+sections one at a time. On the GPU the two shadow-map cascades took about 1.7 ms, though a shadow map hardly changes from
+one frame to the next. Three changes:
+
+- **One call for each pass.** The sections of a pass go to the GPU as a single indirect multi-draw, from a list of
+  arguments written once a frame. wgpu checks every indirect draw's arguments on the GPU by default. The game turns
+  that off, because it writes the arguments itself and keeps them inside its buffers; `WGPU_VALIDATION_INDIRECT_CALL=1`
+  turns it back on. Submitting a frame went from 1.5 ms to about 0.1. A device that cannot start an indirect draw at a
+  given instance draws one section at a time as before, and `ZENITH_NO_BATCHED_DRAWS=1` makes any device do so.
+- **Culling a column at a time.** Sections are kept by chunk column, with a bit for each one present. A column wholly
+  outside a view is passed over with one test, and one wholly inside takes all its sections untested. Culling for the
+  camera and both shadow cascades went from 0.93 ms to 0.29, picking exactly the same sections, which a test checks
+  against culling them one by one.
+- **Shadow maps are kept.** A cascade is drawn again only when the camera has moved more than a block (the near one) or
+  four (the far one), the sun has turned by 0.03 degrees, too little to move most shadows by a texel, or a section inside
+  it has changed. Otherwise the last map is used, with its matrix shifted by however far the camera has moved. In play
+  the sun alone has both drawn again about every 150 ms.
+
+Pictures of the same places from both builds differ by less than 0.6 of 255 on average, mostly in animated water.
+
+The modern look gains the most, because it alone draws shadow maps. Flying keeps most of the gain: at that speed the
+near cascade is drawn again about 11 times a second, still a small share of 350 to 500 frames. Frames that draw a cascade
+again are the slower ones, and the p99 times include them. The classic look and ray tracing draw no shadow maps, so they
+gain only the CPU time.
+
+Ray tracing used to cost nothing, because it replaced the shadow-map passes. Kept maps now cost less than tracing every
+frame: at view distance 16 the modern look draws 562 frames a second without it and 454 with it, and at 32, 382 and 332.
 
 ## The server under load
 

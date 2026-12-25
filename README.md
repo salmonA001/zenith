@@ -100,7 +100,7 @@ Every texture is painted by code and every sound is synthesised, so the game has
 
 ![The same river and forest in the classic look and the modern one](docs/media/looks.jpg)
 
-Classic is the lighter of the two, with no shadow or bloom passes: about 640 frames a second against 340 at view
+Classic is the lighter of the two, with no shadow or bloom passes: about 730 frames a second against 560 at view
 distance 16 on the machine it was built on ([benchmarks](docs/BENCHMARKS.md)).
 
 ### Ray tracing
@@ -117,8 +117,8 @@ pause menu, or `--ray-tracing`, lights the world with traced rays instead of a s
 
 ![A forest with a shadow map, and with ray tracing](docs/media/ray-tracing.jpg)
 
-On the machine it was built on it costs nothing: tracing replaces the two shadow-map passes, which cost more, so the game
-is as fast with it at view distance 16 and faster at 32 ([benchmarks](docs/BENCHMARKS.md)). It uses wgpu's ray queries,
+On the machine it was built on it costs some speed: about 450 frames a second against 560 without it at view distance 16,
+and 330 against 380 at 32 ([benchmarks](docs/BENCHMARKS.md)). It uses wgpu's ray queries,
 which wgpu still calls experimental, so the game asks for them only from a card that offers them, and
 `ZENITH_NO_RAY_TRACING=1` stops it asking at all. Elsewhere the option says it is not available. Each chunk section's
 structure is built straight from the vertices the game already draws, so it takes no second copy of the world.

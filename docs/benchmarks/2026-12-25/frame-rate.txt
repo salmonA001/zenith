@@ -1,0 +1,53 @@
+The build before this change (9b330d9) against the build after it, taking turns on every line, so a change in how
+busy the machine was falls on both alike. Each pair was run twice.
+
+  BENCH_FLAGS="--look modern" tools/bench-client.sh 16 32
+  BENCH_FLAGS="--look modern --ray-tracing" tools/bench-client.sh 16 32 48
+  BENCH_FLAGS="--look classic" tools/bench-client.sh 16 32
+
+Release build, 1920x1080, no window, frame rate uncapped. Same machine as 2026-11-03.
+
+| look | build | view distance | time to a complete view | fps | frame ms (average) | frame ms (p99) | CPU ms a frame | sections drawn | quads | vertex MB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| modern | before | 16 | 2.6 s | 315 | 3.23 | 4.09 | 1.63 | 1818 | 333051 | 83 |
+| modern | after | 16 | 3.7 s | 557 | 1.83 | 2.46 | 0.69 | 1818 | 333051 | 83 |
+| modern | before | 16 | 2.6 s | 306 | 3.33 | 4.28 | 1.59 | 1818 | 333051 | 83 |
+| modern | after | 16 | 3.8 s | 567 | 1.83 | 2.57 | 0.74 | 1818 | 333051 | 83 |
+| modern | before | 32 | 3.8 s | 193 | 5.20 | 6.65 | 2.76 | 7032 | 1460236 | 360 |
+| modern | after | 32 | 3.9 s | 378 | 2.67 | 3.57 | 0.96 | 7032 | 1460236 | 360 |
+| modern | before | 32 | 4.2 s | 194 | 5.19 | 6.42 | 2.73 | 7032 | 1460236 | 360 |
+| modern | after | 32 | 3.8 s | 386 | 2.63 | 3.42 | 0.96 | 7032 | 1460236 | 360 |
+| modern+rt | before | 16 | 2.4 s | 415 | 2.47 | 3.26 | 1.07 | 1818 | 333051 | 83 |
+| modern+rt | after | 16 | 2.3 s | 456 | 2.23 | 2.91 | 0.84 | 1818 | 333051 | 83 |
+| modern+rt | before | 16 | 2.3 s | 440 | 2.31 | 3.09 | 0.98 | 1818 | 333051 | 83 |
+| modern+rt | after | 16 | 2.3 s | 452 | 2.26 | 2.91 | 0.84 | 1818 | 333051 | 83 |
+| modern+rt | before | 32 | 3.8 s | 262 | 3.85 | 4.95 | 1.89 | 7032 | 1460236 | 360 |
+| modern+rt | after | 32 | 3.6 s | 328 | 3.08 | 4.13 | 1.12 | 7032 | 1460236 | 360 |
+| modern+rt | before | 32 | 3.6 s | 267 | 3.78 | 4.66 | 1.79 | 7032 | 1460236 | 360 |
+| modern+rt | after | 32 | 3.9 s | 335 | 3.03 | 3.74 | 1.10 | 7032 | 1460236 | 360 |
+| modern+rt | before | 48 | 5.7 s | 178 | 5.67 | 7.03 | 3.01 | 13708 | 2931355 | 755 |
+| modern+rt | after | 48 | 5.6 s | 244 | 4.14 | 5.05 | 1.51 | 13708 | 2931355 | 755 |
+| modern+rt | before | 48 | 5.6 s | 183 | 5.54 | 7.07 | 2.93 | 13708 | 2931355 | 755 |
+| modern+rt | after | 48 | 6.2 s | 242 | 4.18 | 5.56 | 1.54 | 13708 | 2931355 | 755 |
+| classic | before | 16 | 2.5 s | 653 | 1.56 | 2.02 | 0.65 | 1818 | 333051 | 83 |
+| classic | after | 16 | 2.5 s | 724 | 1.43 | 1.85 | 0.47 | 1818 | 333051 | 83 |
+| classic | before | 16 | 2.7 s | 637 | 1.65 | 2.35 | 0.81 | 1818 | 333051 | 83 |
+| classic | after | 16 | 2.6 s | 734 | 1.41 | 1.82 | 0.50 | 1818 | 333051 | 83 |
+| classic | before | 32 | 4.3 s | 347 | 2.93 | 3.76 | 1.51 | 7032 | 1460236 | 360 |
+| classic | after | 32 | 3.9 s | 470 | 2.16 | 2.57 | 0.71 | 7032 | 1460236 | 360 |
+| classic | before | 32 | 3.8 s | 350 | 2.88 | 3.63 | 1.41 | 7032 | 1460236 | 360 |
+| classic | after | 32 | 4.1 s | 443 | 2.28 | 3.27 | 0.74 | 7032 | 1460236 | 360 |
+
+Flying forward at a sprint (about 11 blocks a second), timed from the third second of flight: the same script
+with `ctl fly` and `ctl walk forward 6 --sprint` started after the view is complete, modern look.
+
+| look | build | view distance | time to a complete view | fps | frame ms (average) | frame ms (p99) | CPU ms a frame | sections drawn | quads | vertex MB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| modern, flying | before | 16 | 4.9 s | 286 | 3.59 | 5.11 | 1.76 | 1792 | 333199 | 92 |
+| modern, flying | after | 16 | 2.7 s | 526 | 1.93 | 3.13 | 0.65 | 1771 | 326351 | 92 |
+| modern, flying | before | 16 | 3.1 s | 319 | 3.20 | 4.59 | 1.41 | 1814 | 335981 | 92 |
+| modern, flying | after | 16 | 3.1 s | 509 | 1.96 | 2.80 | 0.66 | 1776 | 331061 | 92 |
+| modern, flying | before | 32 | 4.0 s | 190 | 5.32 | 7.12 | 2.78 | 7012 | 1466880 | 380 |
+| modern, flying | after | 32 | 3.7 s | 337 | 3.05 | 4.26 | 1.17 | 7023 | 1468429 | 380 |
+| modern, flying | before | 32 | 3.8 s | 194 | 5.21 | 7.21 | 2.68 | 7033 | 1470893 | 380 |
+| modern, flying | after | 32 | 3.5 s | 358 | 2.85 | 5.11 | 1.02 | 7007 | 1465928 | 380 |
